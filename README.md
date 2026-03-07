@@ -77,8 +77,18 @@ python word_toolbar.py
 ### 6) Features in `word_toolbar.py`
 
 - Multi-format generation in one request.
+- Result panel with 2 modes:
+  `Compare each all result` and `Compare result with original`.
+- Per-result tabs: `Result 1..N`.
+- Side-by-side original vs recommended comparison columns.
 - Compare-before-apply diff popup (Original vs Edited).
-- Optional highlight color on applied text.
+- Apply options from config (no popup ask):
+  - Highlight on/off and highlight color
+  - Replace only (disable highlight)
+  - Merge formatting with source on/off
+- Result font controls (system Font + Size) with persistent settings.
+- `Restore default` for result font formatting.
+- Text normalization for better wrapping and fewer empty-line artifacts.
 
 ---
 
@@ -155,8 +165,18 @@ python word_toolbar.py
 ### 6) ฟีเจอร์เพิ่มใน `word_toolbar.py`
 
 - สร้างหลายรูปแบบผลลัพธ์จากคำขอเดียว
+- แผง Result มี 2 โหมด:
+  `Compare each all result` และ `Compare result with original`
+- มีแท็บผลลัพธ์แยก `Result 1..N`
+- เปรียบเทียบแบบ 2 คอลัมน์ Original กับ Recommended result
 - มีหน้าต่างเปรียบเทียบ Original vs Edited ก่อน Apply
-- เลือกไฮไลต์สีข้อความที่ถูก Apply ได้
+- ตั้งค่าการ Apply ล่วงหน้าได้ (ไม่ถามซ้ำทุกครั้ง):
+  - เปิด/ปิดไฮไลต์ และเลือกสีไฮไลต์
+  - Replace อย่างเดียว (ปิดไฮไลต์)
+  - เปิด/ปิด Merge formatting with source
+- เลือกฟอนต์ระบบและขนาดในหน้า Result และจำค่าครั้งล่าสุด
+- มีปุ่ม `Restore default` สำหรับค่าฟอนต์
+- มีการ normalize ข้อความเพื่อลดบรรทัดว่างแฝง และช่วยการ wrap ให้อ่านง่ายขึ้น
 
 ---
 
