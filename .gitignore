@@ -5,3 +5,4 @@ __pycache__/
 *.pyd
 *.log
 .DS_Store
+.word_toolbar_settings.json

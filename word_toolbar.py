@@ -14,7 +14,11 @@ The toolbar stays on top so you can always access it while working in Word.
 import os
 import threading
 import difflib
+import json
+import re
+import unicodedata
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 import win32com.client
@@ -87,6 +91,8 @@ HIGHLIGHT_MAP = {
     "Pink": 5,
 }
 
+SETTINGS_FILE = ".word_toolbar_settings.json"
+
 
 def _build_prompt(command, selected_text, context_before, context_after,
                   document_type, user_custom_instruction, version_count=1):
@@ -111,13 +117,32 @@ def _build_prompt(command, selected_text, context_before, context_after,
     return prompt
 
 
+def _normalize_model_text(text: str) -> str:
+    """Normalize model output for better readability in Tk text widgets."""
+    if not text:
+        return ""
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = unicodedata.normalize("NFC", cleaned)
+    # Remove zero-width/control marks that often cause layout oddities.
+    for mark in ("\u200b", "\u200c", "\u200d", "\u2060", "\ufeff"):
+        cleaned = cleaned.replace(mark, "")
+    cleaned = "\n".join(line.rstrip() for line in cleaned.split("\n"))
+    # Remove whitespace-only lines that look like empty text.
+    cleaned = re.sub(r"(?m)^[ \t]+$", "", cleaned)
+    # Keep paragraph breaks, but avoid excessive empty lines.
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
 def _parse_versions(raw_text: str, expected: int) -> list[str]:
     """Split a single model response into multiple versions using the delimiter."""
-    parts = [p.strip() for p in raw_text.split(VERSION_SEPARATOR) if p.strip()]
+    parts = [_normalize_model_text(p) for p in raw_text.split(VERSION_SEPARATOR)]
+    parts = [p for p in parts if p]
     if len(parts) >= expected:
         return parts[:expected]
     # Fallback: if model didn't use delimiter, return the whole text as one version
-    return parts if parts else [raw_text.strip()]
+    fallback = _normalize_model_text(raw_text)
+    return parts if parts else ([fallback] if fallback else [])
 
 
 def _sanitize(text: str) -> str:
@@ -146,6 +171,8 @@ class WordToolbar:
         self.model_values = _unique_list(MODEL_PRESETS)
         self.pending_snapshot = None
         self.generated_versions = []
+        self.current_result_index = 0
+        self.result_text_widgets = []
         self.last_mirror_signature = None
 
         self.command_var = tk.StringVar(value="Improve Writing")
@@ -156,9 +183,26 @@ class WordToolbar:
         self.compare_before_apply_var = tk.BooleanVar(value=True)
         self.highlight_apply_var = tk.BooleanVar(value=True)
         self.highlight_color_var = tk.StringVar(value="Yellow")
+        self.merge_formatting_var = tk.BooleanVar(value=True)
         self.version_count_var = tk.IntVar(value=3)
         self.live_mirror_var = tk.BooleanVar(value=True)
+        self.result_font_var = tk.StringVar(value="Segoe UI")
+        self.result_font_size_var = tk.IntVar(value=11)
         self.status_var = tk.StringVar(value="Ready — open or connect to a Word document")
+        self.result_font_choices = sorted(set(tkfont.families(self.root)))
+        self._loading_font_settings = False
+
+        self._default_result_font = self._preferred_result_font()
+        self._default_result_font_size = 11
+        self.result_font_var.set(self._default_result_font)
+        self.result_font_size_var.set(self._default_result_font_size)
+        self._load_ui_settings()
+
+        self.result_font_var.trace_add("write", lambda *_: self._on_result_font_changed())
+        self.result_font_size_var.trace_add("write", lambda *_: self._on_result_font_changed())
+        self.highlight_apply_var.trace_add("write", lambda *_: self._save_ui_settings())
+        self.highlight_color_var.trace_add("write", lambda *_: self._save_ui_settings())
+        self.merge_formatting_var.trace_add("write", lambda *_: self._save_ui_settings())
 
         self._init_theme()
 
@@ -225,6 +269,9 @@ class WordToolbar:
             state="readonly",
             width=12,
         ).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Checkbutton(options, text="Merge formatting with source", variable=self.merge_formatting_var).pack(
+            side=tk.LEFT, padx=(16, 0)
+        )
         ttk.Checkbutton(options, text="Mirror selected text in realtime", variable=self.live_mirror_var).pack(
             side=tk.LEFT, padx=(16, 0)
         )
@@ -252,18 +299,50 @@ class WordToolbar:
         self.selection_text.pack(fill=tk.BOTH, expand=True)
 
         right.columnconfigure(0, weight=1)
-        right.rowconfigure(2, weight=1)
-        ttk.Label(right, text="Generated Versions:").grid(row=0, column=0, sticky="w")
+        right.rowconfigure(1, weight=1)
 
-        self.version_listbox = tk.Listbox(right, height=5, exportselection=False)
-        self.version_listbox.grid(row=1, column=0, sticky="ew", pady=(4, 6))
-        self.version_listbox.bind("<<ListboxSelect>>", self._on_version_selected)
+        result_style = ttk.Frame(right)
+        result_style.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        ttk.Label(result_style, text="Font:").pack(side=tk.LEFT)
+        ttk.Combobox(
+            result_style,
+            textvariable=self.result_font_var,
+            values=self.result_font_choices,
+            state="readonly",
+            width=24,
+        ).pack(side=tk.LEFT, padx=(6, 12))
+        ttk.Label(result_style, text="Size:").pack(side=tk.LEFT)
+        ttk.Spinbox(
+            result_style,
+            from_=8,
+            to=36,
+            textvariable=self.result_font_size_var,
+            width=5,
+        ).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(result_style, text="Restore default", command=self._restore_default_result_font).pack(
+            side=tk.LEFT, padx=(10, 0)
+        )
 
-        self.preview = tk.Text(right, wrap=tk.WORD, height=14, font=("Segoe UI", 10))
-        result_scroll = ttk.Scrollbar(right, command=self.preview.yview)
-        self.preview.configure(yscrollcommand=result_scroll.set)
-        result_scroll.grid(row=2, column=1, sticky="ns")
-        self.preview.grid(row=2, column=0, sticky="nsew")
+        self.result_mode_notebook = ttk.Notebook(right)
+        self.result_mode_notebook.grid(row=1, column=0, sticky="nsew")
+
+        self.compare_each_frame = ttk.Frame(self.result_mode_notebook)
+        self.compare_original_frame = ttk.Frame(self.result_mode_notebook)
+        self.result_mode_notebook.add(self.compare_each_frame, text="Compare each all result")
+        self.result_mode_notebook.add(self.compare_original_frame, text="Compare result with original")
+
+        self.compare_each_frame.columnconfigure(0, weight=1)
+        self.compare_each_frame.rowconfigure(0, weight=1)
+        self.compare_original_frame.columnconfigure(0, weight=1)
+        self.compare_original_frame.rowconfigure(0, weight=1)
+
+        self.result_notebook_each = ttk.Notebook(self.compare_each_frame)
+        self.result_notebook_each.grid(row=0, column=0, sticky="nsew")
+        self.result_notebook_each.bind("<<NotebookTabChanged>>", self._on_result_tab_changed)
+
+        self.result_notebook_with_original = ttk.Notebook(self.compare_original_frame)
+        self.result_notebook_with_original.grid(row=0, column=0, sticky="nsew")
+        self.result_notebook_with_original.bind("<<NotebookTabChanged>>", self._on_result_tab_changed)
 
         fmt = ttk.LabelFrame(main, text="Source Formatting", padding=8)
         fmt.pack(fill=tk.BOTH, expand=False, pady=(8, 0))
@@ -379,9 +458,206 @@ class WordToolbar:
 
     def _clear_versions(self):
         self.generated_versions = []
-        self.version_listbox.delete(0, tk.END)
-        self.preview.delete("1.0", tk.END)
+        self.current_result_index = 0
+        self.result_text_widgets = []
+        for tab_id in self.result_notebook_each.tabs():
+            self.result_notebook_each.forget(tab_id)
+        for tab_id in self.result_notebook_with_original.tabs():
+            self.result_notebook_with_original.forget(tab_id)
         self.apply_btn.config(state=tk.DISABLED)
+
+    def _result_font(self, bold=False):
+        family = self.result_font_var.get().strip() or self._default_result_font
+        size = self._safe_int(self.result_font_size_var.get(), 11)
+        size = max(8, min(36, size))
+        if bold:
+            return (family, size, "bold")
+        return (family, size)
+
+    def _preferred_result_font(self) -> str:
+        # Prefer Thai-friendly fonts when available.
+        candidates = [
+            "Leelawadee UI",
+            "TH Sarabun New",
+            "Tahoma",
+            "Noto Sans Thai",
+            "Segoe UI",
+        ]
+        available = set(self.result_font_choices)
+        for name in candidates:
+            if name in available:
+                return name
+        return "Segoe UI"
+
+    def _settings_path(self) -> str:
+        return os.path.join(os.path.dirname(__file__), SETTINGS_FILE)
+
+    def _load_ui_settings(self):
+        path = self._settings_path()
+        if not os.path.exists(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return
+
+        self._loading_font_settings = True
+        try:
+            family = str(data.get("result_font_family", self._default_result_font)).strip()
+            size = self._safe_int(data.get("result_font_size", self._default_result_font_size), self._default_result_font_size)
+            if family in set(self.result_font_choices):
+                self.result_font_var.set(family)
+            else:
+                self.result_font_var.set(self._default_result_font)
+            self.result_font_size_var.set(max(8, min(36, size)))
+            self.highlight_apply_var.set(bool(data.get("highlight_apply", True)))
+            color = str(data.get("highlight_color", "Yellow"))
+            self.highlight_color_var.set(color if color in HIGHLIGHT_CHOICES else "Yellow")
+            self.merge_formatting_var.set(bool(data.get("merge_formatting", True)))
+        finally:
+            self._loading_font_settings = False
+
+    def _save_ui_settings(self):
+        data = {
+            "result_font_family": self.result_font_var.get().strip() or self._default_result_font,
+            "result_font_size": max(8, min(36, self._safe_int(self.result_font_size_var.get(), self._default_result_font_size))),
+            "highlight_apply": bool(self.highlight_apply_var.get()),
+            "highlight_color": self.highlight_color_var.get(),
+            "merge_formatting": bool(self.merge_formatting_var.get()),
+        }
+        try:
+            with open(self._settings_path(), "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=True, indent=2)
+        except Exception:
+            pass
+
+    def _restore_default_result_font(self):
+        self._loading_font_settings = True
+        try:
+            self.result_font_var.set(self._default_result_font)
+            self.result_font_size_var.set(self._default_result_font_size)
+        finally:
+            self._loading_font_settings = False
+        self._refresh_result_fonts()
+        self._save_ui_settings()
+
+    def _on_result_font_changed(self):
+        if self._loading_font_settings:
+            return
+        self._refresh_result_fonts()
+        self._save_ui_settings()
+
+    def _refresh_result_fonts(self):
+        normal_font = self._result_font(bold=False)
+        bold_font = self._result_font(bold=True)
+        alive_widgets = []
+        for widget in self.result_text_widgets:
+            try:
+                if widget.winfo_exists():
+                    widget.configure(font=normal_font)
+                    widget.tag_configure("changed", font=bold_font)
+                    alive_widgets.append(widget)
+            except Exception:
+                continue
+        self.result_text_widgets = alive_widgets
+
+    def _selected_result_index(self) -> int:
+        mode_index = self.result_mode_notebook.index("current") if self.result_mode_notebook.tabs() else 0
+        active = self.result_notebook_each if mode_index == 0 else self.result_notebook_with_original
+        if not active.tabs():
+            return 0
+        try:
+            return active.index("current")
+        except Exception:
+            return 0
+
+    def _on_result_tab_changed(self, event):
+        source = event.widget
+        try:
+            idx = source.index("current")
+        except Exception:
+            return
+
+        self.current_result_index = idx
+        other = self.result_notebook_with_original if source == self.result_notebook_each else self.result_notebook_each
+        if other.tabs() and idx < len(other.tabs()):
+            try:
+                other.select(idx)
+            except Exception:
+                pass
+
+    def _fill_diff_columns(self, original_text: str, edited_text: str, old_view: tk.Text, new_view: tk.Text):
+        for w in (old_view, new_view):
+            w.tag_configure("removed", background="#ffe3e3", foreground="#8b0000")
+            w.tag_configure("added", background="#e6ffe9", foreground="#0b6e2b")
+            w.tag_configure("changed", font=self._result_font(bold=True))
+
+        matcher = difflib.SequenceMatcher(None, original_text, edited_text)
+        opcodes = matcher.get_opcodes()
+        self._insert_diff_text(old_view, original_text, opcodes, side="old")
+        self._insert_diff_text(new_view, edited_text, opcodes, side="new")
+
+        old_view.config(state=tk.DISABLED)
+        new_view.config(state=tk.DISABLED)
+
+    def _create_text_with_scroll(self, parent, font=None):
+        text_widget = tk.Text(
+            parent,
+            wrap=tk.WORD,
+            font=font or self._result_font(),
+            spacing1=0,
+            spacing2=0,
+            spacing3=0,
+        )
+        scroll = ttk.Scrollbar(parent, command=text_widget.yview)
+        text_widget.configure(yscrollcommand=scroll.set)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        text_widget.pack(fill=tk.BOTH, expand=True)
+        self.result_text_widgets.append(text_widget)
+        return text_widget
+
+    def _estimate_widget_height(self, text: str, width_chars: int = 90) -> int:
+        lines = 0
+        for row in (text or "").split("\n"):
+            seg_len = max(1, len(row))
+            lines += max(1, (seg_len + width_chars - 1) // width_chars)
+        return max(8, min(28, lines + 1))
+
+    def _populate_result_tabs(self, versions):
+        original_text = _normalize_model_text((self.pending_snapshot or {}).get("selected_text", ""))
+
+        for idx, text in enumerate(versions):
+            text = _normalize_model_text(text)
+            tab_title = f"Result {idx + 1}"
+            text_height = self._estimate_widget_height(text)
+
+            # Mode 1: compare each result (single result viewer)
+            each_tab = ttk.Frame(self.result_notebook_each)
+            self.result_notebook_each.add(each_tab, text=tab_title)
+            each_text = self._create_text_with_scroll(each_tab)
+            each_text.configure(height=text_height)
+            each_text.insert("1.0", text)
+            each_text.config(state=tk.DISABLED)
+
+            # Mode 2: compare selected result with original in 2 columns
+            compare_tab = ttk.Frame(self.result_notebook_with_original)
+            compare_tab.columnconfigure(0, weight=1)
+            compare_tab.columnconfigure(1, weight=1)
+            compare_tab.rowconfigure(0, weight=1)
+            self.result_notebook_with_original.add(compare_tab, text=tab_title)
+
+            original_box = ttk.LabelFrame(compare_tab, text="Original", padding=6)
+            result_box = ttk.LabelFrame(compare_tab, text="Recommended result", padding=6)
+            original_box.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+            result_box.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+
+            old_view = self._create_text_with_scroll(original_box)
+            new_view = self._create_text_with_scroll(result_box)
+            compare_height = self._estimate_widget_height(original_text + "\n" + text)
+            old_view.configure(height=compare_height)
+            new_view.configure(height=compare_height)
+            self._fill_diff_columns(original_text, text, old_view, new_view)
 
     def _highlight_value(self) -> int:
         return HIGHLIGHT_MAP.get(self.highlight_color_var.get(), HIGHLIGHT_MAP["Yellow"])
@@ -423,6 +699,21 @@ class WordToolbar:
             text="Review changes. Red = removed from original, Green = added in edited, Bold = modified.",
         ).pack(anchor="w", pady=(0, 8))
 
+        result = {"apply": False}
+
+        top_actions = ttk.Frame(main)
+        top_actions.pack(fill=tk.X, pady=(0, 8))
+
+        def _cancel():
+            dlg.destroy()
+
+        def _apply():
+            result["apply"] = True
+            dlg.destroy()
+
+        ttk.Button(top_actions, text="Apply Changes", command=_apply).pack(side=tk.RIGHT)
+        ttk.Button(top_actions, text="Cancel", command=_cancel).pack(side=tk.RIGHT, padx=(0, 8))
+
         pane = ttk.Panedwindow(main, orient=tk.HORIZONTAL)
         pane.pack(fill=tk.BOTH, expand=True)
 
@@ -431,8 +722,8 @@ class WordToolbar:
         pane.add(left, weight=1)
         pane.add(right, weight=1)
 
-        old_view = tk.Text(left, wrap=tk.WORD, font=("Segoe UI", 10))
-        new_view = tk.Text(right, wrap=tk.WORD, font=("Segoe UI", 10))
+        old_view = tk.Text(left, wrap=tk.WORD, font=self._result_font())
+        new_view = tk.Text(right, wrap=tk.WORD, font=self._result_font())
 
         old_scroll = ttk.Scrollbar(left, command=old_view.yview)
         new_scroll = ttk.Scrollbar(right, command=new_view.yview)
@@ -447,7 +738,7 @@ class WordToolbar:
         for w in (old_view, new_view):
             w.tag_configure("removed", background="#ffe3e3", foreground="#8b0000")
             w.tag_configure("added", background="#e6ffe9", foreground="#0b6e2b")
-            w.tag_configure("changed", font=("Segoe UI", 10, "bold"))
+            w.tag_configure("changed", font=self._result_font(bold=True))
 
         matcher = difflib.SequenceMatcher(None, original_text, edited_text)
         opcodes = matcher.get_opcodes()
@@ -456,21 +747,6 @@ class WordToolbar:
 
         old_view.config(state=tk.DISABLED)
         new_view.config(state=tk.DISABLED)
-
-        result = {"apply": False}
-
-        buttons = ttk.Frame(main)
-        buttons.pack(fill=tk.X, pady=(8, 0))
-
-        def _cancel():
-            dlg.destroy()
-
-        def _apply():
-            result["apply"] = True
-            dlg.destroy()
-
-        ttk.Button(buttons, text="Cancel", command=_cancel).pack(side=tk.RIGHT)
-        ttk.Button(buttons, text="Apply Changes", command=_apply).pack(side=tk.RIGHT, padx=(0, 8))
 
         dlg.grab_set()
         self.root.wait_window(dlg)
@@ -579,6 +855,8 @@ class WordToolbar:
                 if not raw:
                     raise RuntimeError("Model returned empty text")
                 versions = _parse_versions(raw, version_count)
+                if not versions:
+                    raise RuntimeError("Model returned unreadable/empty text")
                 self.root.after(0, lambda: self._on_versions_ready(versions))
 
             except Exception as exc:
@@ -588,14 +866,12 @@ class WordToolbar:
 
     def _on_versions_ready(self, versions):
         self.generated_versions = versions
-        self.version_listbox.delete(0, tk.END)
-        labels = VERSION_LABELS[:len(versions)]
-        for idx, text in enumerate(versions):
-            label = labels[idx] if idx < len(labels) else f"Version {idx + 1}"
-            self.version_listbox.insert(tk.END, f"{label} ({len(text)} chars)")
-
-        self.version_listbox.selection_set(0)
-        self._show_version_preview(0)
+        self.current_result_index = 0
+        self._populate_result_tabs(versions)
+        if self.result_notebook_each.tabs():
+            self.result_notebook_each.select(0)
+        if self.result_notebook_with_original.tabs():
+            self.result_notebook_with_original.select(0)
         self.rewrite_btn.config(state=tk.NORMAL)
 
         if self.require_approval_var.get():
@@ -603,17 +879,6 @@ class WordToolbar:
             self._set_status("Versions ready. Review and approve before applying.")
         else:
             self._apply_version(0, auto_mode=True)
-
-    def _show_version_preview(self, index):
-        if index < 0 or index >= len(self.generated_versions):
-            return
-        self.preview.delete("1.0", tk.END)
-        self.preview.insert("1.0", self.generated_versions[index])
-
-    def _on_version_selected(self, _event):
-        if not self.version_listbox.curselection():
-            return
-        self._show_version_preview(self.version_listbox.curselection()[0])
 
     def apply_selected_version(self):
         if not self.generated_versions:
@@ -624,7 +889,7 @@ class WordToolbar:
             messagebox.showwarning("Apply", "Selection snapshot expired. Please generate again.")
             return
 
-        index = self.version_listbox.curselection()[0] if self.version_listbox.curselection() else 0
+        index = self._selected_result_index()
 
         if self.compare_before_apply_var.get():
             original_text = self.pending_snapshot.get("selected_text", "")
@@ -653,18 +918,22 @@ class WordToolbar:
             target.Text = new_text
 
             updated = self.doc.Range(start_pos, start_pos + len(new_text))
-            try:
-                updated.Style = fmt["style_name"]
-            except Exception:
-                pass
-            updated.Font.Name = fmt["font_name"]
-            updated.Font.Size = fmt["font_size"]
-            updated.Font.Bold = fmt["bold"]
-            updated.Font.Italic = fmt["italic"]
-            updated.Font.Color = fmt["color"]
-            updated.ParagraphFormat.Alignment = fmt["alignment"]
+            if self.merge_formatting_var.get():
+                try:
+                    updated.Style = fmt["style_name"]
+                except Exception:
+                    pass
+                updated.Font.Name = fmt["font_name"]
+                updated.Font.Size = fmt["font_size"]
+                updated.Font.Bold = fmt["bold"]
+                updated.Font.Italic = fmt["italic"]
+                updated.Font.Color = fmt["color"]
+                updated.ParagraphFormat.Alignment = fmt["alignment"]
+
             if self.highlight_apply_var.get():
                 updated.HighlightColorIndex = self._highlight_value()
+            else:
+                updated.HighlightColorIndex = HIGHLIGHT_MAP["None"]
 
             self._update_selection_views(new_text, fmt)
             self.pending_snapshot = None
